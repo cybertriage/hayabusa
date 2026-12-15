@@ -16,6 +16,7 @@ use crate::detections::detection::EvtxRecordInfo;
 use super::aggregation_parser::{self, AggregationParseInfo};
 use super::condition_parser;
 use super::count::{self, AggRecordTimeInfo, AggResult, TimeFrameInfo};
+use super::log_source_gate::LogSourceGate;
 use super::selectionnodes::{self, ContainsList, SelectionNode};
 
 pub fn create_rule(rule_path: String, yaml: Yaml) -> RuleNode {
@@ -81,6 +82,9 @@ pub struct RuleNode {
     pub detection: DetectionNode,
     pub(super) countdata: HashMap<String, Vec<AggRecordTimeInfo>>,
     pub correlation_type: CorrelationType,
+    /// Set by init() for rules gated by their log-source selection; such a rule is only
+    /// evaluated against records the gate admits (see log_source_gate).
+    pub gate: Option<LogSourceGate>,
 }
 
 // Debug cannot be derived because DetectionNode holds `dyn SelectionNode` trait objects, so this
@@ -99,6 +103,7 @@ impl RuleNode {
             yaml: yaml_data,
             detection: DetectionNode::new(),
             countdata: HashMap::new(),
+            gate: None,
         }
     }
 
@@ -115,6 +120,7 @@ impl RuleNode {
             yaml: yaml_data,
             detection,
             countdata: HashMap::new(),
+            gate: None,
         }
     }
 
@@ -134,6 +140,7 @@ impl RuleNode {
         }
 
         if errmsgs.is_empty() {
+            self.gate = LogSourceGate::from_rule(&self.yaml);
             Result::Ok(())
         } else {
             Result::Err(errmsgs)

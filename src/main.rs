@@ -2707,26 +2707,29 @@ Any hostnames added to the critical_systems.txt file will have all alerts above 
                     recover_records_cnt += 1;
                 }
 
-                if let Err(e) = record_result {
-                    let evtx_filepath = &path;
-                    let errmsg = format!(
-                        "Failed to parse event file.\nEventFile: {}\nError: {}\n",
-                        evtx_filepath, e
-                    );
-                    if verbose_flag {
-                        AlertMessage::alert(&errmsg).ok();
+                let record = match record_result {
+                    Ok(record) => record,
+                    Err(e) => {
+                        let evtx_filepath = &path;
+                        let errmsg = format!(
+                            "Failed to parse event file.\nEventFile: {}\nError: {}\n",
+                            evtx_filepath, e
+                        );
+                        if verbose_flag {
+                            AlertMessage::alert(&errmsg).ok();
+                        }
+                        if !quiet_errors_flag {
+                            stored_static
+                                .error_log_stack
+                                .lock()
+                                .unwrap()
+                                .push(format!("[ERROR] {errmsg}"));
+                        }
+                        continue;
                     }
-                    if !quiet_errors_flag {
-                        stored_static
-                            .error_log_stack
-                            .lock()
-                            .unwrap()
-                            .push(format!("[ERROR] {errmsg}"));
-                    }
-                    continue;
-                }
+                };
 
-                let data = &record_result.as_ref().unwrap().data;
+                let data = &record.data;
                 if stored_static.computer_metrics_flag {
                     countup_event_by_computer(data, &stored_static.eventkey_alias, &mut timeline);
                     // The computer-metrics command does not perform detection, so only count and check the next record.
@@ -2774,9 +2777,9 @@ Any hostnames added to the critical_systems.txt file will have all alerts above 
                     continue;
                 }
 
-                let recover_record_flag = record_result.is_ok()
-                    && record_result.as_ref().unwrap().allocation == RecordAllocation::EmptyPage;
-                records_per_detect.push((data.to_owned(), recover_record_flag));
+                // The record is not used after this point, so its data is moved into the batch.
+                let recover_record_flag = record.allocation == RecordAllocation::EmptyPage;
+                records_per_detect.push((record.data, recover_record_flag));
             }
             if records_per_detect.is_empty() {
                 break;
@@ -3175,7 +3178,7 @@ Any hostnames added to the critical_systems.txt file will have all alerts above 
                             (is_splunk_json, is_splunk_api_json),
                             &splunk_api_record,
                         ) {
-                            records_per_detect.push((splunk_api_record.to_owned(), false));
+                            records_per_detect.push((splunk_api_record, false));
                         }
                     }
                     continue;
@@ -3255,7 +3258,7 @@ Any hostnames added to the critical_systems.txt file will have all alerts above 
                     (is_splunk_json, is_splunk_api_json),
                     &data,
                 ) {
-                    records_per_detect.push((data.to_owned(), false));
+                    records_per_detect.push((data, false));
                 }
             }
             if records_per_detect.is_empty() {

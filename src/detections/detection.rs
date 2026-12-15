@@ -3,7 +3,7 @@ extern crate csv;
 use chrono::{Duration, TimeZone, Utc};
 use compact_str::CompactString;
 use hashbrown::HashMap;
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use nested::Nested;
 use num_format::{Locale, ToFormattedString};
 use serde_json::Value;
@@ -21,7 +21,7 @@ use crate::detections::field_data_map::FieldDataMapKey;
 use crate::detections::message::{AlertMessage, DetectInfo, TAGS_CONFIG};
 use crate::detections::rule::correlation_parser::parse_correlation_rules;
 use crate::detections::rule::count::{AggRecordTimeInfo, get_sec_timeframe};
-use crate::detections::rule::{self, AggResult, CorrelationType, RuleNode};
+use crate::detections::rule::{self, AggResult, BatchIndex, CorrelationType, RuleNode};
 use crate::detections::utils::{
     create_recordinfos, format_time, get_writable_color, write_color_buffer,
 };
@@ -178,26 +178,46 @@ impl Detection {
         records: Vec<EvtxRecordInfo>,
         stored_static: Arc<StoredStatic>,
     ) -> (Self, Vec<DetectInfo>) {
+        // Lives for one batch only; boxing Skipped would add a heap allocation per skipped rule
+        // per batch.
+        #[allow(clippy::large_enum_variant)]
+        enum RuleTask {
+            Spawned(JoinHandle<(RuleNode, Vec<DetectInfo>)>),
+            // No record in this batch passes the rule's log-source gate.
+            Skipped(RuleNode),
+        }
+
+        // A rule gated by its log-source selection gets only the records the gate admits, and
+        // no task when there are none (see rule::LogSourceGate). Results are still collected in
+        // rule order and each rule visits its records in record order, so the output order is
+        // unchanged.
+        let index = BatchIndex::new(&records);
         let records_arc = Arc::new(records);
         // Spawn an async task for each rule and start executing them.
         let rules = self.rules;
-        let handles: Vec<JoinHandle<(RuleNode, Vec<DetectInfo>)>> =
-            rules
-                .into_iter()
-                .map(|rule| {
-                    let records_cloned = Arc::clone(&records_arc);
-                    let stored_static_cloned = Arc::clone(&stored_static);
-                    spawn(async move {
-                        Detection::execute_rule(rule, records_cloned, stored_static_cloned)
-                    })
-                })
-                .collect();
+        let tasks: Vec<RuleTask> = rules
+            .into_iter()
+            .map(|rule| {
+                let candidates = rule.gate.as_ref().map(|gate| index.candidates(gate));
+                if candidates.as_ref().is_some_and(Vec::is_empty) {
+                    return RuleTask::Skipped(rule);
+                }
+                let records_cloned = Arc::clone(&records_arc);
+                let stored_static_cloned = Arc::clone(&stored_static);
+                RuleTask::Spawned(spawn(async move {
+                    Detection::execute_rule(rule, records_cloned, candidates, stored_static_cloned)
+                }))
+            })
+            .collect();
 
         // Wait for all tasks to complete execution.
         let mut rules = vec![];
         let mut all_log_records = vec![];
-        for handle in handles {
-            let (ret_rule, log_records) = handle.await.unwrap();
+        for task in tasks {
+            let (ret_rule, log_records) = match task {
+                RuleTask::Spawned(handle) => handle.await.unwrap(),
+                RuleTask::Skipped(rule) => (rule, vec![]),
+            };
             rules.push(ret_rule);
             for log_record in log_records {
                 all_log_records.push(log_record);
@@ -348,16 +368,22 @@ impl Detection {
         ret
     }
 
-    // Execute one rule against multiple event records.
+    // Execute one rule against multiple event records: all of them, or only those at
+    // `candidates` (ascending indices) for a rule gated by its log-source selection.
     fn execute_rule(
         mut rule: RuleNode,
         records: Arc<Vec<EvtxRecordInfo>>,
+        candidates: Option<Vec<usize>>,
         stored_static: Arc<StoredStatic>,
     ) -> (RuleNode, Vec<DetectInfo>) {
         let agg_condition = rule.has_agg_condition();
         let stored_static = stored_static.as_ref();
         let mut ret = vec![];
-        for record_info in records.as_ref() {
+        let targets = match &candidates {
+            Some(indices) => Either::Left(indices.iter().map(|&i| &records[i])),
+            None => Either::Right(records.iter()),
+        };
+        for record_info in targets {
             let result = rule.select(
                 record_info,
                 stored_static.verbose_flag,
